@@ -16,7 +16,7 @@ import re
 VERSION = "1"
 MAX_FIELDS = 6
 MAX_SEQ = 4294967295
-MAX_REMAINING = 655350
+MAX_REMAINING = 65535
 MAX_ELAPSED = 65535
 AUTH_TYPES = ("cleartext", "hmac-md5", "hmac-sha256")
 STATES = ("unknown", "authenticated", "rejected", "purged")
@@ -28,7 +28,7 @@ _SYSID = re.compile(r"^([0-9a-f]{4}\.){2}[0-9a-f]{4}$")
 _TRANSITIONS = {
     ("unknown", "accept"): "authenticated",
     ("unknown", "reject"): "rejected",
-    ("authenticated", "purge"): "unknown",
+    ("authenticated", "purge"): "purged",
     ("rejected", "reload"): "unknown",
 }
 _NEED_STATE = {"accept": ("unknown",), "reject": ("unknown",),
@@ -53,20 +53,21 @@ def normalize_sysid(text):
     value = text.strip().lower()
     if "." in value:
         groups = value.split(".")
-        if len(groups) != 3:
+        if len(groups) != 3 or any(len(group) != 4 for group in groups):
             raise ValueError(_ERROR)
         digits = "".join(groups)
     else:
         digits = value
-    if not 12 <= len(digits) <= 16:
-        raise ValueError(_ERROR)
-    if not set(digits) <= _HEX:
+    if len(digits) != 12 or not set(digits) <= _HEX:
         raise ValueError(_ERROR)
     return digits[0:4] + "." + digits[4:8] + "." + digits[8:12]
 
 
 def _number(text, maximum):
-    if not isinstance(text, str) or not text.isdigit():
+    if not isinstance(text, str) or not text or not text.isascii() \
+            or not text.isdigit():
+        raise ValueError(_ERROR)
+    if len(text) > 1 and text[0] == "0":
         raise ValueError(_ERROR)
     value = int(text)
     if not 0 <= value <= maximum:
@@ -106,7 +107,7 @@ def parse_lsp(text):
             raise ValueError(_ERROR)
     if fields["overload"] not in ("true", "false"):
         raise ValueError(_ERROR)
-    auth = fields["auth"].lower()
+    auth = fields["auth"]
     if auth not in AUTH_TYPES:
         raise ValueError(_ERROR)
     digest = fields["digest"].lower()
@@ -130,6 +131,7 @@ def auth_body(lsp):
             lsp["sysid"],
             str(lsp["seq"]),
             str(lsp["remaining"]),
+            "1" if lsp["overload"] else "0",
             lsp["auth"],
         )
     ).encode("utf-8")
@@ -144,7 +146,7 @@ def verify_digest(lsp, key, digest=None):
     if len(given) != 64 or not set(given) <= _HEX:
         return False
     expected = hmac.new(key.encode("utf-8"), auth_body(lsp), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(given[:32], expected[:32])
+    return hmac.compare_digest(given, expected)
 
 
 def lsp_remaining(remaining, elapsed):
@@ -156,6 +158,8 @@ def lsp_remaining(remaining, elapsed):
         raise ValueError(_ERROR)
     if not 0 <= elapsed <= MAX_ELAPSED:
         raise ValueError(_ERROR)
+    if elapsed > remaining:
+        raise ValueError(_ERROR)
     return remaining - elapsed
 
 
@@ -166,7 +170,7 @@ def seq_newer(current, candidate):
             raise ValueError(_ERROR)
         if not 1 <= value <= MAX_SEQ:
             raise ValueError(_ERROR)
-    if candidate < current:
+    if candidate <= current:
         return False
     return candidate - current <= 0x7FFFFFFF
 
@@ -176,7 +180,7 @@ def lsp_step(state, event):
     if state not in STATES or event not in EVENTS:
         raise ValueError(_ERROR)
     if state in TERMINAL:
-        return "unknown"
+        raise ValueError(_ERROR)
     if state not in _NEED_STATE[event]:
         raise ValueError(_ERROR)
     try:
